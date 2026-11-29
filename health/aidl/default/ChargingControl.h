@@ -12,6 +12,7 @@
 #include <android/binder_auto_utils.h>
 #include <android/binder_status.h>
 #include <string>
+#include <mutex>
 
 namespace aidl {
 namespace vendor {
@@ -47,6 +48,7 @@ struct ChargingControl : public BnChargingControl {
     [[maybe_unused]] const ChargingEnabledNode* mChargingEnabledNode;
     [[maybe_unused]] const std::string* mChargingDeadlineNode;
     [[maybe_unused]] const ChargingLimitNode* mChargingLimitNode;
+    std::mutex mChargingLimitMutex;
 };
 
 }  // namespace health
