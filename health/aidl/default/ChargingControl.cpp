@@ -64,6 +64,34 @@ static const std::vector<ChargingLimitNode> kChargingLimitNodes = {
 
 #define OPEN_RETRY_COUNT 10
 
+#if defined(HEALTH_CHARGING_CONTROL_SUPPORTS_LIMIT) && \
+        defined(HEALTH_CHARGING_CONTROL_ENABLE_PATH)
+static bool readLimitGate(bool* enabled) {
+    std::string value;
+    if (!android::base::ReadFileToString(HEALTH_CHARGING_CONTROL_ENABLE_PATH, &value, true)) {
+        PLOG(ERROR) << "Failed to read charge limit enable gate";
+        return false;
+    }
+    value = android::base::Trim(value);
+    if (value != "0" && value != "1") {
+        LOG(ERROR) << "Unexpected charge limit enable gate: " << value;
+        return false;
+    }
+    *enabled = value == "1";
+    return true;
+}
+
+static bool setLimitGate(bool enabled) {
+    if (!android::base::WriteStringToFile(enabled ? "1" : "0",
+                                           HEALTH_CHARGING_CONTROL_ENABLE_PATH, true)) {
+        PLOG(ERROR) << "Failed to write charge limit enable gate";
+        return false;
+    }
+    bool actual;
+    return readLimitGate(&actual) && actual == enabled;
+}
+#endif
+
 ChargingControl::ChargingControl()
     : mChargingEnabledNode(nullptr), mChargingDeadlineNode(nullptr), mChargingLimitNode(nullptr) {
 #ifdef HEALTH_CHARGING_CONTROL_SUPPORTS_TOGGLE
@@ -213,6 +241,18 @@ ndk::ScopedAStatus ChargingControl::setChargingDeadline(int64_t /* deadline */) 
 
 #ifdef HEALTH_CHARGING_CONTROL_SUPPORTS_LIMIT
 ndk::ScopedAStatus ChargingControl::getChargingLimit(ChargingLimitInfo* _aidl_return) {
+    std::lock_guard<std::mutex> lock(mChargingLimitMutex);
+#ifdef HEALTH_CHARGING_CONTROL_ENABLE_PATH
+    bool enabled;
+    if (!readLimitGate(&enabled)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    if (!enabled) {
+        _aidl_return->min = 0;
+        _aidl_return->max = 100;
+        return ndk::ScopedAStatus::ok();
+    }
+#endif
     std::string content;
     if (!android::base::ReadFileToString(mChargingLimitNode->min_path, &content, true)) {
         LOG(ERROR) << "Failed to read current charging limit min value";
@@ -230,18 +270,60 @@ ndk::ScopedAStatus ChargingControl::getChargingLimit(ChargingLimitInfo* _aidl_re
 }
 
 ndk::ScopedAStatus ChargingControl::setChargingLimit(const ChargingLimitInfo& limit) {
+    std::lock_guard<std::mutex> lock(mChargingLimitMutex);
+#ifdef HEALTH_CHARGING_CONTROL_ENABLE_PATH
+    const bool reset = limit.max == 100 && limit.min == 0;
+    if (!reset && (limit.min < 50 || limit.max < 55 || limit.max > 100 ||
+                   limit.min >= limit.max)) {
+        LOG(ERROR) << "Invalid charge limit request: " << limit.min << "-" << limit.max;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    bool enabled;
+    if (!readLimitGate(&enabled)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+    if (reset && !enabled) {
+        return ndk::ScopedAStatus::ok();
+    }
+    if (!reset && !enabled && !setLimitGate(true)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+#endif
     if (!android::base::WriteStringToFile(std::to_string(limit.max), mChargingLimitNode->max_path,
                                           true)) {
         LOG(ERROR) << "Failed to write to charging limit max node: " << strerror(errno);
+#ifdef HEALTH_CHARGING_CONTROL_ENABLE_PATH
+        setLimitGate(false);
+#endif
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
 
     if (!android::base::WriteStringToFile(std::to_string(limit.min), mChargingLimitNode->min_path,
                                           true)) {
         LOG(ERROR) << "Failed to write to charging limit min node: " << strerror(errno);
+#ifdef HEALTH_CHARGING_CONTROL_ENABLE_PATH
+        setLimitGate(false);
+#endif
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
 
+#ifdef HEALTH_CHARGING_CONTROL_ENABLE_PATH
+    if (reset) {
+        if (!setLimitGate(false)) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        }
+    } else {
+        std::string actualMin, actualMax;
+        if (!android::base::ReadFileToString(mChargingLimitNode->min_path, &actualMin, true) ||
+            !android::base::ReadFileToString(mChargingLimitNode->max_path, &actualMax, true) ||
+            android::base::Trim(actualMin) != std::to_string(limit.min) ||
+            android::base::Trim(actualMax) != std::to_string(limit.max)) {
+            LOG(ERROR) << "Charge limit threshold readback mismatch";
+            setLimitGate(false);
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        }
+    }
+#endif
     return ndk::ScopedAStatus::ok();
 }
 #else
